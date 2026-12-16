@@ -1,10 +1,10 @@
 // Licensed under the MIT License.
-#define _CRT_SECURE_NO_WARNINGS
 
 #include "dcap_provider.h"
 #include <curl_easy.h>
 #include "local_cache.h"
 #include "private.h"
+#include "bounded_copy.h"
 
 #include <cassert>
 #include <chrono>
@@ -140,7 +140,7 @@ static std::string get_env_variable(std::string env_variable)
     auto retval = get_env_variable_no_log(env_variable);
     if (!retval.second.empty())
     {
-        log(SGX_QL_LOG_WARNING, retval.second.c_str());
+        log(SGX_QL_LOG_WARNING, "%s", retval.second.c_str());
     }
     return retval.first;
 }
@@ -233,8 +233,7 @@ static std::string get_collateral_version()
             log(SGX_QL_LOG_ERROR,
                 "Value specified in environment variable '%s' is invalid. "
                 "Acceptable values for sgx are v2, v3 or v4",
-                collateral_version.c_str(),
-                MAX_ENV_VAR_LENGTH);
+                collateral_version.c_str());
 
             log(SGX_QL_LOG_INFO,
                 "Using default collateral version '%s'.",
@@ -270,8 +269,7 @@ static std::string get_collateral_version_tdx()
             log(SGX_QL_LOG_ERROR,
                 "Value specified in environment variable '%s' is invalid. "
                 "Acceptable values for tdx are empty or v4",
-                collateral_version.c_str(),
-                MAX_ENV_VAR_LENGTH);
+                collateral_version.c_str());
 
             log(SGX_QL_LOG_INFO,
                 "Using default tdx collateral version '%s'.",
@@ -448,14 +446,9 @@ static std::string get_region_url()
                         result.begin(),
                         [](unsigned char c) { return std::tolower(c); });
 
-                    time_t max_age = 0;
-                    tm* max_age_s = localtime(&max_age);
-                    // We don't check expiration for region cache, so there's no need to
-                    // worry about its expiration date
-                    int cache_time_seconds = 0;
-
-                    max_age_s->tm_sec += cache_time_seconds;
-                    time_t expiration_time = time(nullptr) + mktime(max_age_s);
+                    // The region cache is read with checkExpiration=false,
+                    // so its expiry value is never consulted.
+                    const time_t expiration_time = time(nullptr);
 
                     log(SGX_QL_LOG_INFO, "Caching region url '%s'", result.c_str());
 
@@ -549,7 +542,7 @@ static std::string bypass_base_url()
     }
 
     log(SGX_QL_LOG_WARNING,
-        "Bypass default base URL:'%s'",
+        "Bypass default base URL (%s): '%s'",
         ENV_BYPASS_BASE_URL,
         env_bypass_base_url.c_str());
     return env_bypass_base_url;
@@ -628,7 +621,13 @@ static inline quote3_error_t fill_qpl_string_buffer(
         return SGX_QL_ERROR_OUT_OF_MEMORY;
     }
 
-    memcpy(buffer, content.data(), bufferLength);
+    if (!bounded_copy(buffer, bufferLength, content.data(), bufferLength))
+    {
+        delete[] buffer;
+        buffer = nullptr;
+        log(SGX_QL_LOG_ERROR, "Failed to copy string into output buffer.");
+        return SGX_QL_ERROR_UNEXPECTED;
+    }
     return SGX_QL_SUCCESS;
 }
 
@@ -645,7 +644,13 @@ static inline quote3_error_t fill_qpl_string_buffer(
         log(SGX_QL_LOG_ERROR, "Out of memory thrown");
         return SGX_QL_ERROR_OUT_OF_MEMORY;
     }
-    memcpy(buffer, content.data(), content.size());
+    if (!bounded_copy(buffer, bufferLength, content.data(), content.size()))
+    {
+        delete[] buffer;
+        buffer = nullptr;
+        log(SGX_QL_LOG_ERROR, "Failed to copy data into output buffer.");
+        return SGX_QL_ERROR_UNEXPECTED;
+    }
     return SGX_QL_SUCCESS;
 }
 
@@ -730,9 +735,9 @@ bool get_cache_expiration_time(
         if (cache_time_seconds < 0)
         {
             log(SGX_QL_LOG_ERROR,
-                "Negative cache max-age '%d' for '%s'. Collateral will not be "
+                "Negative cache max-age '%lld' for '%s'. Collateral will not be "
                 "cached.",
-                cache_time_seconds,
+                static_cast<long long>(cache_time_seconds),
                 url.c_str());
             return false;
         }
@@ -740,9 +745,9 @@ bool get_cache_expiration_time(
         if (cache_time_seconds > MAX_CACHE_TIME_SECONDS)
         {
             log(SGX_QL_LOG_ERROR,
-                "Caching control '%d' larger than maximum '%d' seconds. "
+                "Caching control '%lld' larger than maximum '%d' seconds. "
                 "Collateral will not be cached",
-                cache_time_seconds,
+                static_cast<long long>(cache_time_seconds),
                 MAX_CACHE_TIME_SECONDS);
             return false;
         }
@@ -771,10 +776,10 @@ bool get_cache_expiration_time(
 
     log(
         SGX_QL_LOG_INFO,
-        "Collateral '%s' will remain valid in cache for '%d' seconds. "
+        "Collateral '%s' will remain valid in cache for '%lld' seconds. "
         "Expiration = %s (epoch=%lld)",
         url.c_str(),
-        cache_time_seconds,
+        static_cast<long long>(cache_time_seconds),
         exp_str.c_str(),
         static_cast<long long>(expiration_time));
 
@@ -1153,7 +1158,7 @@ static sgx_plat_error_t hex_decode(const std::string& hex_string, T* decoded)
     if (hex_string.size() != EXPECTED_STRING_SIZE)
     {
         log(SGX_QL_LOG_ERROR,
-            "Malformed hex-encoded data. Size is not %u.",
+            "Malformed hex-encoded data. Size is not %zu.",
             EXPECTED_STRING_SIZE);
         return SGX_PLAT_ERROR_INVALID_PARAMETER;
     }
@@ -1786,7 +1791,17 @@ bool check_cache(
             cached_file_name.c_str());
 
         *pp_quote_config = (sgx_ql_config_t*)(new uint8_t[cache_hit->size()]);
-        memcpy(*pp_quote_config, cache_hit->data(), cache_hit->size());
+        if (!bounded_copy(
+                *pp_quote_config,
+                cache_hit->size(),
+                cache_hit->data(),
+                cache_hit->size()))
+        {
+            delete[] reinterpret_cast<uint8_t*>(*pp_quote_config);
+            *pp_quote_config = nullptr;
+            log(SGX_QL_LOG_ERROR, "Failed to copy cached quote config.");
+            return false;
+        }
 
         // re-aligning the p_cert_data pointer
         (*pp_quote_config)->p_cert_data =
@@ -1837,9 +1852,7 @@ quote3_error_t store_certificate_internal(
     uint8_t* buf = new uint8_t[buf_size];
     memset(buf, 0, buf_size);
 
-#ifndef NDEBUG
-    const uint8_t* buf_end = buf + buf_size;
-#endif
+    const uint8_t* const buf_end = buf + buf_size;
 
     *pp_quote_config = reinterpret_cast<sgx_ql_config_t*>(buf);
     buf += sizeof(sgx_ql_config_t);
@@ -1849,7 +1862,17 @@ quote3_error_t store_certificate_internal(
     (*pp_quote_config)->version = SGX_QL_CONFIG_VERSION_1;
     (*pp_quote_config)->p_cert_data = buf;
     (*pp_quote_config)->cert_data_size = cert_data_size;
-    memcpy((*pp_quote_config)->p_cert_data, cert_data.data(), cert_data_size);
+    if (!bounded_copy(
+            (*pp_quote_config)->p_cert_data,
+            static_cast<size_t>(buf_end - buf),
+            cert_data.data(),
+            cert_data_size))
+    {
+        delete[] reinterpret_cast<uint8_t*>(*pp_quote_config);
+        *pp_quote_config = nullptr;
+        log(SGX_QL_LOG_ERROR, "Certificate data does not fit in quote config.");
+        return SGX_QL_ERROR_UNEXPECTED;
+    }
     buf += cert_data_size;
     assert(buf == buf_end);
 
@@ -2294,9 +2317,7 @@ extern "C" sgx_plat_error_t sgx_ql_get_revocation_info(
 
         buffer = new char[buffer_size];
         memset(buffer, 0, buffer_size);
-#ifndef NDEBUG
-        const char* buffer_end = buffer + buffer_size;
-#endif
+        const char* const buffer_end = buffer + buffer_size;
         *pp_revocation_info =
             reinterpret_cast<sgx_ql_revocation_info_t*>(buffer);
         buffer += sizeof(**pp_revocation_info);
@@ -2312,8 +2333,9 @@ extern "C" sgx_plat_error_t sgx_ql_get_revocation_info(
                 static_cast<uint32_t>(tcb_info.size());
             buffer += tcb_info.size();
             assert(buffer < buffer_end);
-            memcpy(
+            bounded_copy_or_throw(
                 (*pp_revocation_info)->tcb_info,
+                buffer_end,
                 tcb_info.data(),
                 tcb_info.size());
 
@@ -2322,8 +2344,9 @@ extern "C" sgx_plat_error_t sgx_ql_get_revocation_info(
                 static_cast<uint32_t>(tcb_issuer_chain.size());
             buffer += tcb_issuer_chain.size() + 1; // skip null terminator
             assert(buffer <= buffer_end);
-            memcpy(
+            bounded_copy_or_throw(
                 (*pp_revocation_info)->tcb_issuer_chain,
+                buffer_end,
                 tcb_issuer_chain.data(),
                 tcb_issuer_chain.size());
         }
@@ -2346,8 +2369,9 @@ extern "C" sgx_plat_error_t sgx_ql_get_revocation_info(
                     &(*pp_revocation_info)->crls[i].crl_data_size);
                 buffer += crls[i].size() + 1; // skip null terminator
                 assert(buffer < buffer_end);
-                memcpy(
+                bounded_copy_or_throw(
                     (*pp_revocation_info)->crls[i].crl_data,
+                    buffer_end,
                     crls[i].data(),
                     crls[i].size());
 
@@ -2357,8 +2381,9 @@ extern "C" sgx_plat_error_t sgx_ql_get_revocation_info(
                 buffer +=
                     crl_issuer_chains[i].size() + 1; // skip null terminator
                 assert(buffer <= buffer_end);
-                memcpy(
+                bounded_copy_or_throw(
                     (*pp_revocation_info)->crls[i].crl_issuer_chain,
+                    buffer_end,
                     crl_issuer_chains[i].data(),
                     crl_issuer_chains[i].size());
             }
@@ -2459,9 +2484,7 @@ extern "C" sgx_plat_error_t sgx_get_qe_identity_info(
         buffer = new char[total_buffer_size];
         memset(buffer, 0, total_buffer_size);
 
-#ifndef NDEBUG
-        const char* buffer_end = buffer + total_buffer_size;
-#endif
+        const char* const buffer_end = buffer + total_buffer_size;
         // fill in the qe info
         p_qe_identity_info = reinterpret_cast<sgx_qe_identity_info_t*>(buffer);
 
@@ -2472,8 +2495,9 @@ extern "C" sgx_plat_error_t sgx_get_qe_identity_info(
         p_qe_identity_info->qe_id_info_size =
             static_cast<uint32_t>(identity_info.size());
         p_qe_identity_info->qe_id_info = buffer;
-        memcpy(
+        bounded_copy_or_throw(
             p_qe_identity_info->qe_id_info,
+            buffer_end,
             identity_info.data(),
             identity_info.size());
         buffer += identity_info.size() + 1; // skip null terminator
@@ -2485,8 +2509,9 @@ extern "C" sgx_plat_error_t sgx_get_qe_identity_info(
         p_qe_identity_info->issuer_chain = buffer;
         buffer += issuer_chain.size() + 1; // skip null terminator
         assert(buffer == buffer_end);
-        memcpy(
+        bounded_copy_or_throw(
             p_qe_identity_info->issuer_chain,
+            buffer_end,
             issuer_chain.data(),
             issuer_chain.size());
         *pp_qe_identity_info = p_qe_identity_info;

@@ -2,9 +2,9 @@
 // Licensed under the MIT License.
 
 #define NOMINMAX // tell windows NOT to define "min" and "max" macros
-#define _CRT_SECURE_NO_WARNINGS // no strncpy_s on Linux, allow use of strcpy
 
 #include "curl_easy.h"
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <limits>
@@ -74,8 +74,10 @@ curl_easy::error::error(CURLcode c, const char* f) : code(c)
         f = "<unknown function>";
     }
 
-    strncpy(function, f, sizeof(function));
-    function[sizeof(function) - 1] = 0;
+    // strncpy is banned and glibc has no strncpy_s: bound the copy explicitly.
+    const size_t length = strnlen(f, sizeof(function) - 1);
+    std::copy_n(f, length, function);
+    function[length] = 0;
 }
 
 char const* curl_easy::error::what() const noexcept
