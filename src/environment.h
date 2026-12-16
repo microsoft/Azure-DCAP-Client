@@ -35,7 +35,7 @@ static std::pair<std::string, std::string> get_env_variable_no_log(
     const char* env_value;
     std::stringstream error_message_stream;
 #ifdef __LINUX__
-    env_value = getenv(env_variable.c_str());
+    env_value = secure_getenv(env_variable.c_str());
     if (env_value == NULL)
     {
         error_message_stream << "Could not retrieve environment variable for '"

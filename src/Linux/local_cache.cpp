@@ -191,10 +191,10 @@ static void make_dir(const std::string& dirname, mode_t mode)
 
 static void load_cache_locations()
 {
-    cache_locations[0] = ::getenv("AZDCAP_CACHE");
-    cache_locations[1] = ::getenv("XDG_CACHE_HOME");
-    cache_locations[2] = ::getenv("HOME");
-    cache_locations[3] = ::getenv("TMPDIR");
+    cache_locations[0] = ::secure_getenv("AZDCAP_CACHE");
+    cache_locations[1] = ::secure_getenv("XDG_CACHE_HOME");
+    cache_locations[2] = ::secure_getenv("HOME");
+    cache_locations[3] = ::secure_getenv("TMPDIR");
 
     // The fallback location isn't an environment variable
     cache_locations[4] = "/tmp/";

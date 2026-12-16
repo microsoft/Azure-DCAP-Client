@@ -5,6 +5,7 @@
 #include <gtest/gtest.h>
 
 #undef NDEBUG // ensure that asserts are never compiled out
+#include <array>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
@@ -17,6 +18,7 @@
 #endif
 
 #include "../local_cache.h"
+#include "../bounded_copy.h"
 
 #if defined(__LINUX__)
 typedef bool boolean;
@@ -233,3 +235,49 @@ TEST(testLocalCache, ThreadSafetyTest)
     ASSERT_TRUE(ThreadSafetyTest());
 }
 
+
+TEST(testBoundedCopy, ExactFit)
+{
+    const uint8_t src[4] = {1, 2, 3, 4};
+    uint8_t dst[4] = {};
+    ASSERT_TRUE(bounded_copy(dst, sizeof(dst), src, sizeof(src)));
+    ASSERT_EQ(0, memcmp(dst, src, sizeof(src)));
+}
+
+TEST(testBoundedCopy, OversizeCopiesNothing)
+{
+    const uint8_t src[5] = {1, 2, 3, 4, 5};
+    uint8_t dst[4] = {9, 9, 9, 9};
+    ASSERT_FALSE(bounded_copy(dst, sizeof(dst), src, sizeof(src)));
+    for (uint8_t b : dst)
+    {
+        ASSERT_EQ(9, b);
+    }
+}
+
+TEST(testBoundedCopy, ZeroCountAcceptsNull)
+{
+    ASSERT_TRUE(bounded_copy(nullptr, 0, nullptr, 0));
+}
+
+TEST(testBoundedCopy, NullPointersRejected)
+{
+    uint8_t dst[4] = {};
+    const uint8_t src[4] = {};
+    ASSERT_FALSE(bounded_copy(nullptr, sizeof(dst), src, 1));
+    ASSERT_FALSE(bounded_copy(dst, sizeof(dst), nullptr, 1));
+}
+
+TEST(testBoundedCopy, OrThrowRespectsRange)
+{
+    char buffer[8] = {};
+    const char data[] = "abcd";
+    bounded_copy_or_throw(buffer + 4, buffer + sizeof(buffer), data, 4);
+    ASSERT_EQ(0, memcmp(buffer + 4, data, 4));
+    ASSERT_THROW(
+        bounded_copy_or_throw(buffer + 5, buffer + sizeof(buffer), data, 4),
+        std::overflow_error);
+    ASSERT_THROW(
+        bounded_copy_or_throw(buffer + 4, buffer, data, 1),
+        std::overflow_error);
+}

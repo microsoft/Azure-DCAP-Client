@@ -21,6 +21,10 @@
 #include <mutex>
 #include <time.h>
 #include "environment.h"
+#ifdef __LINUX__
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 using namespace std;
 
@@ -102,10 +106,10 @@ static inline void enable_debug_logging(string level)
         }
         else 
         {
-            printf(
-                "Azure Quote Provider: libdcap_quoteprov.so [%s]: %s\n",
-                log_level_string(SGX_QL_LOG_INFO).c_str(),
-                logging_enabled_message);
+            const string line = "Azure Quote Provider: libdcap_quoteprov.so [" +
+                                log_level_string(SGX_QL_LOG_INFO) + "]: " +
+                                logging_enabled_message + "\n";
+            fputs(line.c_str(), stdout);
         }
     }
 }
@@ -123,10 +127,10 @@ void init_debug_log()
 
         if (!log_level.second.empty())
         {
-            printf(
-                "Azure Quote Provider: libdcap_quoteprov.so [%s]: %s\n",
-                log_level_string(SGX_QL_LOG_ERROR).c_str(),
-                log_level.second.c_str());
+            const string line = "Azure Quote Provider: libdcap_quoteprov.so [" +
+                                log_level_string(SGX_QL_LOG_ERROR) + "]: " +
+                                log_level.second + "\n";
+            fputs(line.c_str(), stdout);
         }
         debug_log_initialized = true;
     }
@@ -143,7 +147,12 @@ void log_message(sgx_ql_log_level_t level, const char* message)
     char date[100];
 	
 #if defined __LINUX__ 
-    strftime(date, sizeof(date), "%F %X", localtime(&nowTimeT));
+    struct tm calendarDate {};
+    if (localtime_r(&nowTimeT, &calendarDate) == nullptr ||
+        strftime(date, sizeof(date), "%F %X", &calendarDate) == 0)
+    {
+        date[0] = '\0';
+    }
 #else 
 	struct tm calendarDate;
 	localtime_s(&calendarDate, &nowTimeT);
@@ -170,14 +179,19 @@ void log_message(sgx_ql_log_level_t level, const char* message)
 
 	if (envVarShouldWeWriteToLogs.first == WRITE_TO_LOGS_ACTIVE_VALUE) {
 
-		FILE *f = fopen(logFileName.c_str(), "a");
-		if (f == NULL) {
-			printf("Error opening log file");
-			exit(1);
+		// O_NOFOLLOW: never write through a symlink planted in /tmp.
+		// A library must not exit the host process, so failures are reported only.
+		int fd = open(logFileName.c_str(),
+			O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW | O_CLOEXEC, 0600);
+		if (fd < 0) {
+			fputs("Error opening log file\n", stderr);
+		} else {
+			const ssize_t written = write(fd, logMessage.data(), logMessage.size());
+			if (written < 0 || static_cast<size_t>(written) != logMessage.size()) {
+				fputs("Error writing log file\n", stderr);
+			}
+			close(fd);
 		}
-		fprintf(f, "%s", logMessage.c_str());
-		fflush(f);
-		fclose(f);
 	}
 #endif
 	
@@ -192,7 +206,7 @@ void log_message(sgx_ql_log_level_t level, const char* message)
         {
             if (level <= debug_log_level)
             {
-                printf("%s", logMessage.c_str());
+                fputs(logMessage.c_str(), stdout);
             }
         }
     }
@@ -228,16 +242,23 @@ void log_message(sgx_ql_log_level_t level, const char* message)
 //
 // Global logging function.
 //
-void log(sgx_ql_log_level_t level, const char* fmt, ...)
+void log(sgx_ql_log_level_t level, DCAP_PRINTF_FORMAT_STRING const char* fmt, ...)
 {
     char message[512];
     va_list args;
     va_start(args, fmt);
+    // fmt is checked against its arguments at compile time (private.h).
 #pragma warning(suppress : 25141) // all fmt buffers come from static strings
-    vsnprintf(message, sizeof(message), fmt, args);
+    const int written = vsnprintf(message, sizeof(message), fmt, args);
     va_end(args);
 
-    // ensure buf is always null-terminated
+    if (written < 0)
+    {
+        log_message(level, "Failed to format log message.");
+        return;
+    }
+
+    // ensure buf is always null-terminated; longer messages are truncated
     message[sizeof(message) - 1] = 0;
     log_message(level, message);
 }
